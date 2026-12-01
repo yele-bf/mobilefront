@@ -64,6 +64,14 @@ class NetworkStatus {
   /// précise + services de position actifs). null sinon.
   final String? wifiSsid;
 
+  /// Vrai si le Wi-Fi ET les données mobiles sont actifs en même temps.
+  /// Dans ce cas l'app doit demander à l'utilisateur laquelle utiliser.
+  final bool bothActive;
+
+  /// Interface qui porte réellement Internet : 'wifi', 'mobile', 'ethernet'
+  /// ou null si indéterminée.
+  final String? activeInterface;
+
   const NetworkStatus({
     required this.connectionType,
     this.cellularTech,
@@ -79,6 +87,8 @@ class NetworkStatus {
     this.wifiRssi,
     this.wifiStandard,
     this.wifiSsid,
+    this.bothActive = false,
+    this.activeInterface,
   });
 
   bool get isWifi => connectionType == 'WiFi';
@@ -92,7 +102,30 @@ class NetworkStatus {
       'NetworkStatus($connectionType, tech=$cellularTech, sim=$simOperator, '
       'slot=$dataSimSlot/$simCount, dbm=$signalDbm, rsrp=$signalRsrp, '
       'rsrq=$signalRsrq, nrRsrp=$signalNrRsrp, nrRsrq=$signalNrRsrq, '
-      'wifiRssi=$wifiRssi, wifiStandard=$wifiStandard, wifiSsid=$wifiSsid)';
+      'wifiRssi=$wifiRssi, wifiStandard=$wifiStandard, wifiSsid=$wifiSsid, '
+      'bothActive=$bothActive, active=$activeInterface)';
+}
+
+/// Interfaces réseau actives à un instant donné.
+///
+/// Contrairement à [NetworkStatus.connectionType] (une seule valeur), cette
+/// vue expose le fait que Wi-Fi et données mobiles peuvent être actifs
+/// simultanément — cas où l'utilisateur doit choisir la connexion du test.
+class NetworkInterfaces {
+  final bool wifi;
+  final bool mobile;
+
+  /// 'wifi', 'mobile', 'ethernet' ou null si indéterminée.
+  final String? active;
+
+  const NetworkInterfaces({
+    this.wifi = false,
+    this.mobile = false,
+    this.active,
+  });
+
+  /// Wi-Fi et données mobiles actifs en même temps : choix obligatoire.
+  bool get bothActive => wifi && mobile;
 }
 
 /// Service d'information réseau : type de connexion (connectivity_plus) +
@@ -118,7 +151,8 @@ class NetworkInfoService {
       return const NetworkStatus(connectionType: 'Web');
     }
 
-    final connectionType = await _connectionType();
+    final interfaces = await getInterfaces();
+    final connectionType = _connectionTypeFrom(interfaces);
 
     String? wifiSsid; // alimenté depuis le canal natif ci-dessous
 
@@ -213,24 +247,105 @@ class NetworkInfoService {
       signalNrRsrq: signalNrRsrq,
       wifiRssi: wifiRssi,
       wifiStandard: wifiStandard,
+      bothActive: interfaces.bothActive,
+      activeInterface: interfaces.active,
     );
     logger.i('📶 $status');
     return status;
   }
 
-  Future<String> _connectionType() async {
+  /// Détecte les interfaces actives : Wi-Fi, données mobiles, et celle qui
+  /// porte Internet. S'appuie sur le canal natif Android ; sur les autres
+  /// plateformes (et si le canal manque), repli sur connectivity_plus.
+  Future<NetworkInterfaces> getInterfaces() async {
+    if (kIsWeb) return const NetworkInterfaces();
+
+    if (Platform.isAndroid) {
+      try {
+        final info = await _channel
+            .invokeMapMethod<String, dynamic>('getNetworkInterfaces');
+        if (info != null) {
+          return NetworkInterfaces(
+            wifi: info['wifi'] == true,
+            mobile: info['mobile'] == true,
+            active: (info['active'] as String?)?.trim(),
+          );
+        }
+      } on MissingPluginException {
+        // Canal absent (tests) : repli ci-dessous.
+      } catch (e) {
+        logger.w('Lecture interfaces échouée: $e');
+      }
+    }
+
     try {
       final results = await _connectivity.checkConnectivity();
-      // connectivity_plus 6.x renvoie une liste ; on prend le lien actif.
-      if (results.contains(ConnectivityResult.wifi)) return 'WiFi';
-      if (results.contains(ConnectivityResult.mobile)) return 'Mobile';
-      if (results.contains(ConnectivityResult.ethernet)) return 'Ethernet';
-      if (results.contains(ConnectivityResult.none)) return 'Aucune';
-      return 'Inconnu';
+      final wifi = results.contains(ConnectivityResult.wifi);
+      final mobile = results.contains(ConnectivityResult.mobile);
+      final ethernet = results.contains(ConnectivityResult.ethernet);
+      // connectivity_plus ne dit pas laquelle est prioritaire : quand les
+      // deux sont présentes, on laisse `active` indéterminée pour forcer le
+      // choix de l'utilisateur au lancement du test.
+      final active = ethernet
+          ? 'ethernet'
+          : (results.contains(ConnectivityResult.none)
+              ? 'none'
+              : (wifi && !mobile
+                  ? 'wifi'
+                  : (mobile && !wifi ? 'mobile' : null)));
+      return NetworkInterfaces(wifi: wifi, mobile: mobile, active: active);
     } catch (e) {
       logger.e('Erreur détection connexion: $e');
-      return 'Inconnu';
+      return const NetworkInterfaces();
     }
+  }
+
+  /// Force les requêtes du processus à sortir par l'interface [kind]
+  /// ('wifi' ou 'mobile') pendant un test. Retourne false si le routage n'a
+  /// pas pu être appliqué — l'appelant doit alors prévenir l'utilisateur.
+  Future<bool> bindProcessTo(String kind) async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    try {
+      final ok = await _channel
+          .invokeMethod<bool>('bindTestNetwork', {'kind': kind});
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      logger.w('Routage réseau impossible ($kind): $e');
+      return false;
+    }
+  }
+
+  /// Libère le routage forcé et revient au réseau par défaut du système.
+  /// À appeler dans tous les cas après le test (succès comme échec).
+  Future<void> unbindProcess() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('unbindTestNetwork');
+    } on MissingPluginException {
+      // Canal absent : rien à libérer.
+    } catch (e) {
+      logger.w('Libération du routage échouée: $e');
+    }
+  }
+
+  String _connectionTypeFrom(NetworkInterfaces interfaces) {
+    switch (interfaces.active) {
+      case 'wifi':
+        return 'WiFi';
+      case 'mobile':
+        return 'Mobile';
+      case 'ethernet':
+        return 'Ethernet';
+      case 'none':
+        return 'Aucune';
+    }
+    // Interface indéterminée (ex. les deux actives) : on garde l'ancien
+    // comportement d'affichage, le choix réel se fait au lancement du test.
+    if (interfaces.wifi) return 'WiFi';
+    if (interfaces.mobile) return 'Mobile';
+    return 'Inconnu';
   }
 
   String? _operatorFromMccMnc(String? mccMnc) {

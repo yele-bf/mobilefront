@@ -208,22 +208,26 @@ class _CoverageScreenState extends State<CoverageScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           children: [
             for (final entry in kMapTypeLabels.entries)
-              Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: ChoiceChip(
-                  label: Text(entry.value,
-                      style: TextStyle(
-                          fontSize: 12,
-                          color: _mapType == entry.key
-                              ? Colors.white
-                              : YeleColors.surface.ink)),
-                  selected: _mapType == entry.key,
-                  selectedColor: YeleColors.primary,
-                  showCheckmark: false,
-                  labelPadding: const EdgeInsets.symmetric(horizontal: 8),
-                  onSelected: (_) => setState(() => _mapType = entry.key),
+              // La couverture n'a de sens qu'en réseau mobile : en fixe, le
+              // type disparaît de la barre (même règle que le dashboard, qui
+              // masque le bouton « Carte de couverture »).
+              if (_netType == 'mobile' || entry.key != 'coverage')
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(entry.value,
+                        style: TextStyle(
+                            fontSize: 12,
+                            color: _mapType == entry.key
+                                ? Colors.white
+                                : YeleColors.surface.ink)),
+                    selected: _mapType == entry.key,
+                    selectedColor: YeleColors.primary,
+                    showCheckmark: false,
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    onSelected: (_) => setState(() => _mapType = entry.key),
+                  ),
                 ),
-              ),
           ],
         ),
       ),
@@ -314,8 +318,14 @@ class _CoverageScreenState extends State<CoverageScreen> {
             // Réseau : mobile / fixe
             _pillToggle('Mobile', Icons.smartphone, _netType == 'mobile',
                 () => setState(() => _netType = 'mobile')),
-            _pillToggle('Fixe', Icons.home, _netType == 'fixe',
-                () => setState(() => _netType = 'fixe')),
+            _pillToggle('Fixe', Icons.home, _netType == 'fixe', () {
+              setState(() {
+                _netType = 'fixe';
+                // La couverture est une carte mobile : en basculant en fixe,
+                // on revient sur Global (choix validé).
+                if (_mapType == 'coverage') _mapType = 'global';
+              });
+            }),
             const VerticalDivider(width: 10),
             _dropDown('Opérateur',
                 ['', ..._operatorChoices],

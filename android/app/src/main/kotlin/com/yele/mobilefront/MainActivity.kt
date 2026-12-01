@@ -7,6 +7,9 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Process
@@ -36,6 +39,19 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "getTelephony" -> result.success(telephonyInfo())
+                    // Correction 3 : savoir si Wi-Fi ET données mobiles sont
+                    // actives en même temps, et laquelle porte Internet.
+                    "getNetworkInterfaces" -> result.success(networkInterfaces())
+                    // Force le trafic du processus sur l'interface choisie
+                    // pendant un test, puis le libère (bindProcessToNetwork).
+                    "bindTestNetwork" -> {
+                        val kind = call.argument<String>("kind") ?: ""
+                        result.success(bindTestNetwork(kind))
+                    }
+                    "unbindTestNetwork" -> {
+                        unbindTestNetwork()
+                        result.success(true)
+                    }
                     "getDeviceMarketingName" -> result.success(deviceMarketingName())
                     "requestPhonePermission" -> result.success(ensurePhonePermission())
                     "hasPhonePermission" -> result.success(hasPhonePermission())
@@ -215,6 +231,84 @@ class MainActivity : FlutterActivity() {
     private fun txBytes(): Long {
         val bytes = TrafficStats.getUidTxBytes(Process.myUid())
         return if (bytes == TrafficStats.UNSUPPORTED.toLong()) -1L else bytes
+    }
+
+    /// Correction 3 — Interfaces actives et interface qui porte Internet.
+    ///
+    /// `wifi`/`mobile` sont vrais dès que le réseau correspondant a la
+    /// capacité INTERNET (les deux peuvent être vrais en même temps) ;
+    /// `active` dit par où passe réellement le trafic par défaut.
+    private fun networkInterfaces(): Map<String, Any?> {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return mapOf("wifi" to false, "mobile" to false, "active" to null)
+        var wifi = false
+        var mobile = false
+        var active: String? = null
+        try {
+            val defaultNetwork =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) cm.activeNetwork else null
+            for (network in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(network) ?: continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                val isWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val isMobile = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                if (isWifi) wifi = true
+                if (isMobile) mobile = true
+                if (network == defaultNetwork) {
+                    active = when {
+                        isWifi -> "wifi"
+                        isMobile -> "mobile"
+                        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                        else -> null
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Constructeur récalcitrant : on renvoie ce qu'on a pu lire.
+        }
+        return mapOf("wifi" to wifi, "mobile" to mobile, "active" to active)
+    }
+
+    /// Correction 3 — Force les requêtes du processus sur le réseau [kind]
+    /// (« wifi » ou « mobile ») via [ConnectivityManager.bindProcessToNetwork].
+    ///
+    /// Retourne false si aucun réseau actif ne porte ce transport ou si la
+    /// plateforme refuse le routage : l'appelant prévient alors l'utilisateur
+    /// au lieu de mesurer une connexion qui n'est pas celle annoncée.
+    private fun bindTestNetwork(kind: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val transport = when (kind.lowercase()) {
+            "wifi" -> NetworkCapabilities.TRANSPORT_WIFI
+            "mobile" -> NetworkCapabilities.TRANSPORT_CELLULAR
+            else -> return false
+        }
+        return try {
+            val target: Network? = cm.allNetworks.firstOrNull { network ->
+                val caps = cm.getNetworkCapabilities(network) ?: return@firstOrNull false
+                caps.hasTransport(transport) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+            if (target == null) {
+                false
+            } else {
+                cm.bindProcessToNetwork(target)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /// Correction 3 — Libère le routage forcé (retour au réseau par défaut).
+    private fun unbindTestNetwork() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.bindProcessToNetwork(null)
+        } catch (_: Exception) {
+            // Déjà délié ou plateforme sans support : rien à faire.
+        }
     }
 
     /// IMP-01 — Instantané des compteurs de trafic de l'application (tous

@@ -1,4 +1,7 @@
 import 'dart:math' as math;
+import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart'
+    show kIsWeb, defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:webview_flutter/webview_flutter.dart';
@@ -63,6 +66,18 @@ class _FullTestScreenState extends State<FullTestScreen>
 
   _Stage _stage = _Stage.idle;
   String _phaseLabel = '';
+
+  /// Motif lisible du dernier échec de test (null = aucun échec).
+  ///
+  /// Un échec ne doit jamais être silencieux : ce message est affiché dans
+  /// une carte dédiée avec des actions (relancer, historique, carte…).
+  String? _error;
+
+  /// Interface imposée pendant le test ('wifi'/'mobile'), null = aucune.
+  /// Renseignée uniquement quand Wi-Fi et données mobiles sont actifs
+  /// ensemble ; libérée dès la fin des mesures.
+  String? _forcedNetwork;
+
   String _metricUnit = 'Mb/s';
   double _phaseProgress = 0; // avancement de la phase en cours (0-1)
 
@@ -141,15 +156,15 @@ class _FullTestScreenState extends State<FullTestScreen>
       _fai = status.isWifi
           ? (loc?.operator.isNotEmpty == true ? loc!.operator : '—')
           : '—';
-      _mobileNet = _formatMobile(status);
+      _mobileNet = _formatMobile(status, status.isWifi);
     });
   }
 
   /// Règle produit : le nom de l'opérateur seul — pas la techno (déjà
   /// affichée par « Connexion »), pas le numéro de SIM. « — » en Wi-Fi et
   /// si le nom n'est pas déterminé (jamais un code brut type « 613 01 »).
-  String _formatMobile(NetworkStatus s) {
-    if (s.isWifi) return '—';
+  String _formatMobile(NetworkStatus s, bool usingWifi) {
+    if (usingWifi) return '—';
     final sim = s.simOperator;
     return (sim != null && sim.isNotEmpty) ? sim : '—';
   }
@@ -215,30 +230,59 @@ class _FullTestScreenState extends State<FullTestScreen>
     if (_stage == _Stage.running) return;
     // ISS-09 : blocage du test tant que la localisation n'est pas disponible.
     if (!await _ensureGpsAllowed()) return;
+
+    // Correction 3 : Wi-Fi et données mobiles actifs ensemble → l'utilisateur
+    // choisit la connexion du test, puis on force réellement le routage.
+    final chosen = await _chooseConnectionIfAmbiguous();
+    if (chosen == null) return; // annulé : aucun test lancé
+    if (chosen != 'auto') {
+      final bound = await _net.bindProcessTo(chosen);
+      if (!bound) {
+        if (!mounted) return;
+        final label = chosen == 'wifi' ? 'Wi-Fi' : 'données mobiles';
+        setState(() {
+          _error = 'Impossible de forcer la connexion $label. '
+              'Désactivez l\'autre réseau (Wi-Fi ou données mobiles), '
+              'puis relancez le test.';
+        });
+        return;
+      }
+      _forcedNetwork = chosen;
+    }
+
     setState(() {
       _stage = _Stage.running;
       _phaseLabel = 'Initialisation…';
+      _error = null;
       _download = _upload = _ping = 0;
       _coreValue = _coreTarget = 0;
       _arc = _arcTarget = 0;
       _phaseProgress = 0;
       _streamRows = const [];
       _activeQuality = null;
+      // Un échec précédent peut avoir laissé un lecteur vidéo ou une WebView
+      // affiché : on revient à l'écran de test avant de relancer.
+      _stream = null;
+      _web = null;
     });
 
     try {
       final gps = await _location.requestGpsPosition();
       final ipLoc = await _location.getCurrentLocation();
       final status = await _net.getStatus();
+      // Correction 3 : si l'utilisateur a imposé une interface, c'est elle
+      // qui qualifie le test — même si le système en annonce une autre.
+      final usingWifi =
+          _forcedNetwork == 'wifi' || (_forcedNetwork == null && status.isWifi);
       // Métriques de signal : typées selon la connexion utilisée. En Wi-Fi on
       // ne remonte pas de métriques cellulaires, en données mobiles pas de
       // RSSI Wi-Fi — chaque famille de champs reste cohérente.
-      final signalDbm = status.isWifi ? null : status.signalDbm;
-      final signalRsrp = status.isWifi ? null : status.signalRsrp;
-      final signalRsrq = status.isWifi ? null : status.signalRsrq;
-      final signalNrRsrp = status.isWifi ? null : status.signalNrRsrp;
-      final signalNrRsrq = status.isWifi ? null : status.signalNrRsrq;
-      final wifiRssi = status.isWifi ? status.wifiRssi : null;
+      final signalDbm = usingWifi ? null : status.signalDbm;
+      final signalRsrp = usingWifi ? null : status.signalRsrp;
+      final signalRsrq = usingWifi ? null : status.signalRsrq;
+      final signalNrRsrp = usingWifi ? null : status.signalNrRsrp;
+      final signalNrRsrq = usingWifi ? null : status.signalNrRsrq;
+      final wifiRssi = usingWifi ? status.wifiRssi : null;
       final deviceModel = await _device.getDeviceDisplayName();
       final osVersion = await _device.getOSVersion();
 
@@ -247,15 +291,15 @@ class _FullTestScreenState extends State<FullTestScreen>
           // Règle produit : « Connexion » = techno seule en SIM ; FAI
           // affiché uniquement en Wi-Fi (celui du réseau mobile est
           // déduit de l'IP mais non montré, il reste pour le backend).
-          _connection = status.isWifi ? 'WiFi' : (status.cellularTech ?? '—');
-          _fai = status.isWifi
+          _connection = usingWifi ? 'WiFi' : (status.cellularTech ?? '—');
+          _fai = usingWifi
               ? (ipLoc?.operator.isNotEmpty == true ? ipLoc!.operator : '—')
               : '—';
-          _mobileNet = _formatMobile(status);
+          _mobileNet = _formatMobile(status, usingWifi);
           // SSID divulgué par l'appareil uniquement en Wi-Fi ; le cache
           // Android peut renvoyer « <unknown ssid> » si la localisation
           // est éteinte : on n'affiche jamais cette valeur.
-          final rawSsid = status.isWifi ? (status.wifiSsid ?? '').trim() : '';
+          final rawSsid = usingWifi ? (status.wifiSsid ?? '').trim() : '';
           _wifiSsid = (rawSsid.isNotEmpty && rawSsid != '<unknown ssid>')
               ? rawSsid
               : '—';
@@ -265,8 +309,8 @@ class _FullTestScreenState extends State<FullTestScreen>
       // Règle métier : l'opérateur SIM et la techno radio ne sont remontés
       // que pour les tests faits avec la carte SIM. En Wi-Fi, ces champs
       // restent vides, même si une SIM est insérée dans l'appareil.
-      final simOperator = status.isWifi ? null : status.simOperator;
-      final cellularTech = status.isWifi ? null : status.cellularTech;
+      final simOperator = usingWifi ? null : status.simOperator;
+      final cellularTech = usingWifi ? null : status.cellularTech;
 
       final result = await _api.runSpeedTest(
         signalDbm: signalDbm,
@@ -275,11 +319,11 @@ class _FullTestScreenState extends State<FullTestScreen>
         signalNrRsrp: signalNrRsrp,
         signalNrRsrq: signalNrRsrq,
         wifiRssi: wifiRssi,
-        wifiSsid: status.isWifi ? status.wifiSsid : null,
+        wifiSsid: usingWifi ? status.wifiSsid : null,
         // Ligne « Technologie » (retour produit B1) : norme du Wi-Fi
         // (« Wi-Fi 5 »…, repli « Wi-Fi ») si le test passe par le Wi-Fi,
         // 2G/3G/4G/5G avec une SIM.
-        technology: status.isWifi
+        technology: usingWifi
             ? ((status.wifiStandard ?? '').isNotEmpty
                 ? status.wifiStandard
                 : 'Wi-Fi')
@@ -287,7 +331,7 @@ class _FullTestScreenState extends State<FullTestScreen>
         latitude: gps?.latitude ?? ipLoc?.latitude,
         longitude: gps?.longitude ?? ipLoc?.longitude,
         location: ipLoc != null ? '${ipLoc.city}, ${ipLoc.countryName}' : null,
-        networkType: status.networkBadge,
+        networkType: usingWifi ? 'WiFi' : (status.cellularTech ?? 'Mobile'),
         operator: ipLoc?.operator,
         simOperator: simOperator,
         cellularTech: cellularTech,
@@ -309,6 +353,10 @@ class _FullTestScreenState extends State<FullTestScreen>
         autoUpload: false,
       );
 
+      // Le routage forcé ne doit pas survivre au test : on libère dès la fin
+      // des mesures, avant d'afficher le bilan.
+      await _releaseForcedNetwork();
+
       if (!mounted) return;
       setState(() {
         _stage = _Stage.idle;
@@ -325,13 +373,104 @@ class _FullTestScreenState extends State<FullTestScreen>
             builder: (_) =>
                 ScoreScreen(result: result, selection: widget.selection)),
       );
-    } catch (_) {
+    } catch (e) {
+      await _releaseForcedNetwork();
       if (!mounted) return;
       setState(() {
         _stage = _Stage.idle;
-        _phaseLabel = 'Échec du test. Vérifiez la connexion.';
+        _phaseLabel = '';
+        // Aucun échec ne doit rester muet : le motif est traduit et affiché
+        // dans une carte avec des actions (voir _errorCard).
+        _error = _describeTestError(e);
+        _stream = null;
+        _web = null;
+        _activeQuality = null;
+        _phaseProgress = 0;
       });
     }
+  }
+
+  /// Correction 3 — Quand Wi-Fi et données mobiles sont actifs ensemble,
+  /// demande à l'utilisateur par où doit passer le test.
+  ///
+  /// Retourne 'wifi', 'mobile', 'auto' (aucune ambiguïté) ou null si
+  /// l'utilisateur annule — dans ce cas aucun test n'est lancé.
+  Future<String?> _chooseConnectionIfAmbiguous() async {
+    // Le routage natif n'existe que sur Android ; ailleurs on ne demande rien.
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return 'auto';
+    final interfaces = await _net.getInterfaces();
+    if (!interfaces.bothActive) return 'auto';
+    if (!mounted) return null;
+    final choice = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Deux connexions actives'),
+        content: const Text(
+          'Le Wi-Fi et les données mobiles sont actifs en même temps. '
+          'Laquelle doit être utilisée pour ce test ?\n\n'
+          'Le résultat sera rattaché à la connexion choisie.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Annuler'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('mobile'),
+            icon: const Icon(Icons.signal_cellular_alt),
+            label: const Text('Données mobiles'),
+          ),
+          FilledButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('wifi'),
+            icon: const Icon(Icons.wifi),
+            label: const Text('Wi-Fi'),
+          ),
+        ],
+      ),
+    );
+    return choice; // null = annulé
+  }
+
+  /// Libère le routage forcé et revient au réseau par défaut du système.
+  Future<void> _releaseForcedNetwork() async {
+    if (_forcedNetwork == null) return;
+    _forcedNetwork = null;
+    await _net.unbindProcess();
+  }
+
+  /// Traduit une exception de test en motif lisible par l'utilisateur.
+  ///
+  /// Les erreurs réseau viennent de Dio ; le reste (streaming, navigation,
+  /// natif) retombe sur un message générique mais explicite.
+  String _describeTestError(Object e) {
+    if (e is DioException) {
+      switch (e.type) {
+        case DioExceptionType.connectionTimeout:
+        case DioExceptionType.sendTimeout:
+        case DioExceptionType.receiveTimeout:
+        case DioExceptionType.transformTimeout:
+          return 'Délai dépassé : le serveur de test n\'a pas répondu à temps.';
+        case DioExceptionType.connectionError:
+          return 'Connexion impossible. Vérifiez votre réseau (Wi-Fi ou données mobiles), puis réessayez.';
+        case DioExceptionType.badCertificate:
+          return 'Certificat du serveur de test invalide.';
+        case DioExceptionType.cancel:
+          return 'Test annulé.';
+        case DioExceptionType.badResponse:
+          final code = e.response?.statusCode;
+          if (code != null && code >= 500) {
+            return 'Le serveur de test est indisponible (erreur $code). Réessayez dans quelques instants.';
+          }
+          if (code != null) {
+            return 'Le serveur de test a refusé la requête (erreur $code).';
+          }
+          return 'Réponse invalide du serveur de test.';
+        case DioExceptionType.unknown:
+          return 'Connexion perdue pendant le test. Vérifiez votre réseau, puis réessayez.';
+      }
+    }
+    return 'Une erreur inattendue a interrompu le test. Vous pouvez le relancer.';
   }
 
   void _onProgress(SpeedTestProgress p) {
@@ -419,6 +558,7 @@ class _FullTestScreenState extends State<FullTestScreen>
   }
 
   Widget _centerArea() {
+    if (_error != null) return _errorCard();
     if (_showVideo) return _videoCard();
     if (_showWeb) return _webCard();
     // Tous les écrans de test affichent le bouton START : débit inclus.
@@ -426,6 +566,112 @@ class _FullTestScreenState extends State<FullTestScreen>
     // lance explicitement depuis le bouton central, pas depuis la jauge.
     if (!widget.selection.speed) return _startButton();
     return _gaugeWithStart();
+  }
+
+  /// Carte affichée quand un test échoue : motif lisible + actions.
+  ///
+  /// Sans elle, un échec ne laissait qu'un message fugace (et invisible,
+  /// car rendu seulement pendant `_stage == running`).
+  Widget _errorCard() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 20, 16, 12),
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(18),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: YeleColors.warn, width: 2),
+        ),
+        child: Column(
+          children: [
+            const Icon(Icons.error_outline, color: YeleColors.warn, size: 42),
+            const SizedBox(height: 8),
+            const Text('Échec du test',
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF2C3650))),
+            const SizedBox(height: 6),
+            Text(_error ?? '',
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                    fontSize: 13, color: Color(0xFF4A5568), height: 1.35)),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.icon(
+                  onPressed: _start,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Relancer'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      Navigator.of(context).pushNamed('/history'),
+                  icon: const Icon(Icons.history),
+                  label: const Text('Historique'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () =>
+                      Navigator.of(context).pushNamed('/coverage'),
+                  icon: const Icon(Icons.map_outlined),
+                  label: const Text('Carte'),
+                ),
+                TextButton.icon(
+                  onPressed: _showOtherTestSheet,
+                  icon: const Icon(Icons.tune),
+                  label: const Text('Autre test'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Propose les autres tests et remplace l'écran courant.
+  Future<void> _showOtherTestSheet() async {
+    final route = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 14, 16, 6),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text('Choisir un autre test',
+                    style: TextStyle(
+                        fontSize: 15, fontWeight: FontWeight.w800)),
+              ),
+            ),
+            for (final (r, label, icon) in <(String, String, IconData)>[
+              ('/full', 'Test complet', Icons.speed),
+              ('/speed', 'Speed test', Icons.download),
+              ('/streaming', 'Test de streaming', Icons.play_circle_outline),
+              ('/browsing', 'Test de navigation', Icons.public),
+            ])
+              ListTile(
+                leading: Icon(icon),
+                title: Text(label),
+                onTap: () => Navigator.of(ctx).pop(r),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (route == null || !mounted) return;
+    // Même test que celui en cours : on relance directement.
+    if (route == widget.route) {
+      _start();
+      return;
+    }
+    Navigator.of(context).pushReplacementNamed(route);
   }
 
   Widget _startButton() {
